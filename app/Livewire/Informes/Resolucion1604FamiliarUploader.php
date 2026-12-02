@@ -2,6 +2,7 @@
 
 namespace App\Livewire\Informes;
 
+use App\Services\Resolucion1604\FamiliarColombia\Resolucion1604FamiliarExcelReader;
 use App\Services\Resolucion1604\FamiliarColombia\Resolucion1604FamiliarExporter;
 use App\Support\Livewire\HandlesTemporaryUploads;
 use Illuminate\Support\Facades\Storage;
@@ -9,6 +10,8 @@ use Illuminate\Support\Str;
 use Livewire\Attributes\Locked;
 use Livewire\Component;
 use Livewire\WithFileUploads;
+use RuntimeException;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Throwable;
 
 final class Resolucion1604FamiliarUploader extends Component
@@ -41,6 +44,13 @@ final class Resolucion1604FamiliarUploader extends Component
 
     public ?string $hoja = null;
 
+    public ?string $archivoNombre = null;
+
+    #[Locked]
+    public ?string $erroresPath = null;
+
+    public ?string $erroresName = null;
+
     public function mount(): void
     {
         $this->periodo = now()->subMonthNoOverflow()->format('Y-m');
@@ -64,6 +74,7 @@ final class Resolucion1604FamiliarUploader extends Component
         $this->limpiarResultado();
 
         try {
+            $this->archivoNombre = $this->archivo?->getClientOriginalName();
             $this->validateOnly('periodo');
 
             $folder = 'uploads/resolucion1604-familiar/'.Str::uuid();
@@ -92,8 +103,9 @@ final class Resolucion1604FamiliarUploader extends Component
             ];
 
             if (! ($result['success'] ?? false)) {
-                $this->error = 'El Excel contiene errores estructurales que deben corregirse antes de generar el TXT.';
+                $this->error = 'El Excel contiene datos faltantes o inválidos según la guía. Revisa las filas indicadas antes de generar el TXT.';
                 $this->mensaje = null;
+                $this->guardarReporteValidacion($validation['records'] ?? []);
 
                 return;
             }
@@ -102,10 +114,21 @@ final class Resolucion1604FamiliarUploader extends Component
             $this->txtName = (string) $result['txt_name'];
             $this->generado = true;
             $this->mensaje = 'El TXT de la Resolución 1604 fue generado correctamente con 39 campos.';
+            if ($this->advertencias !== []) {
+                $this->guardarReporteValidacion();
+            }
         } catch (Throwable $exception) {
             report($exception);
             $this->error = 'No fue posible procesar el archivo: '.$exception->getMessage();
             $this->mensaje = null;
+            if ($this->erroresPath === null) {
+                try {
+                    $this->guardarReporteValidacion();
+                } catch (Throwable $reportException) {
+                    report($reportException);
+                    $this->error .= ' No fue posible guardar el reporte de errores.';
+                }
+            }
         } finally {
             if (isset($folder)) {
                 Storage::disk('local')->deleteDirectory($folder);
@@ -130,9 +153,82 @@ final class Resolucion1604FamiliarUploader extends Component
         );
     }
 
+    public function descargarErrores(): ?BinaryFileResponse
+    {
+        if (! is_string($this->erroresPath) || ! is_file($this->erroresPath)) {
+            $this->error = 'El reporte de errores ya no está disponible. Valida nuevamente el Excel.';
+
+            return null;
+        }
+
+        return response()->download(
+            $this->erroresPath,
+            $this->erroresName ?: basename($this->erroresPath),
+            ['Content-Type' => 'text/plain; charset=UTF-8'],
+        );
+    }
+
+    /** @param array<int, array{source_row: int, values: array<int, string>, original_values?: array<int, string>}> $records */
+    private function guardarReporteValidacion(array $records = []): void
+    {
+        $lines = [
+            'RESOLUCION 1604 - FAMILIAR COLOMBIA',
+            'REPORTE DE ERRORES Y VALIDACION DEL EXCEL',
+            'Generado: '.now()->format('Y-m-d H:i:s'),
+            'Archivo: '.($this->archivoNombre ?? 'No disponible'),
+            'Periodo: '.$this->periodo,
+            'Hoja: '.($this->hoja ?: 'No se pudo identificar'),
+            'Estado: '.($this->generado ? 'TXT generado' : 'TXT no generado: requiere revision'),
+            'Registros: '.($this->resumen['registros'] ?? 0),
+            'Registros invalidos: '.($this->resumen['invalidos'] ?? 0),
+            'Errores: '.count($this->erroresValidacion),
+            'Advertencias y correcciones: '.count($this->advertencias),
+            '',
+            'Resultado: '.($this->error ?? $this->mensaje ?? ''),
+            '',
+            'ERRORES QUE REQUIEREN REVISION',
+        ];
+        foreach ($this->erroresValidacion as $item) {
+            $lines[] = 'Fila '.data_get($item, 'source_row', '—').' | Campo '.data_get($item, 'field_number', '—').' '.data_get($item, 'field_name', '');
+            $lines[] = 'Valor: '.data_get($item, 'value', '');
+            $lines[] = 'Detalle: '.data_get($item, 'message', '');
+            $lines[] = '';
+        }
+        if ($this->erroresValidacion === []) {
+            $lines[] = $this->error !== null ? 'El procesamiento se detuvo antes de obtener el detalle por fila.' : 'Sin errores de validacion.';
+        }
+        $lines[] = '';
+        $lines[] = 'ADVERTENCIAS Y CORRECCIONES APLICADAS';
+        foreach ($this->advertencias as $item) {
+            $lines[] = 'Fila '.data_get($item, 'source_row', '—').' | '.data_get($item, 'field_name', '');
+            $lines[] = 'Valor recibido: '.data_get($item, 'value', '');
+            $lines[] = 'Detalle: '.data_get($item, 'message', '');
+            $lines[] = '';
+        }
+        $lines[] = '';
+        $lines[] = 'CONTEXTO DE LAS FILAS CON ERRORES - 39 CAMPOS';
+        foreach ($records as $record) {
+            $lines[] = '';
+            $lines[] = 'FILA EXCEL: '.$record['source_row'];
+            foreach (Resolucion1604FamiliarExcelReader::FIELD_NAMES as $index => $field) {
+                $lines[] = str_pad((string) ($index + 1), 2, '0', STR_PAD_LEFT).' '.$field
+                    .' | Original: '.($record['original_values'][$index] ?? '')
+                    .' | Normalizado: '.($record['values'][$index] ?? '');
+            }
+        }
+
+        $fileName = 'ERRORES_1604_FAMILIAR_'.now()->format('Ymd_His').'.txt';
+        $relativePath = 'reports/resolucion1604-familiar-validacion/'.Str::uuid().'/'.$fileName;
+        if (! Storage::disk('local')->put($relativePath, "\xEF\xBB\xBF".implode("\r\n", $lines))) {
+            throw new RuntimeException('No fue posible guardar el reporte de errores.');
+        }
+        $this->erroresPath = Storage::disk('local')->path($relativePath);
+        $this->erroresName = $fileName;
+    }
+
     public function reiniciar(): void
     {
-        $this->reset(['archivo', 'procesando', 'generado', 'mensaje', 'error', 'resumen', 'erroresValidacion', 'advertencias', 'txtPath', 'txtName', 'hoja']);
+        $this->reset(['archivo', 'procesando', 'generado', 'mensaje', 'error', 'resumen', 'erroresValidacion', 'advertencias', 'txtPath', 'txtName', 'hoja', 'archivoNombre', 'erroresPath', 'erroresName']);
         $this->periodo = now()->subMonthNoOverflow()->format('Y-m');
         $this->resetValidation();
     }
@@ -146,6 +242,9 @@ final class Resolucion1604FamiliarUploader extends Component
         $this->txtPath = null;
         $this->txtName = null;
         $this->hoja = null;
+        $this->archivoNombre = null;
+        $this->erroresPath = null;
+        $this->erroresName = null;
     }
 
     public function render()

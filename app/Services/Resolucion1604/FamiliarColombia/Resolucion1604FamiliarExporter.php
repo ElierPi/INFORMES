@@ -10,8 +10,7 @@ final class Resolucion1604FamiliarExporter
 {
     public function __construct(
         private readonly Resolucion1604FamiliarExcelReader $reader,
-    ) {
-    }
+    ) {}
 
     /** @return array<string, mixed> */
     public function export(string $path, string $period): array
@@ -45,9 +44,13 @@ final class Resolucion1604FamiliarExporter
         ];
 
         if ($errors !== []) {
+            $records = array_values(array_filter($rows,
+                static fn (array $record): bool => in_array($record['source_row'], $invalidRows, true),
+            ));
+
             return [
                 'success' => false,
-                'validation' => compact('statistics', 'errors', 'warnings'),
+                'validation' => compact('statistics', 'errors', 'warnings', 'records'),
                 'sheet_name' => $dataset['sheet_name'],
                 'header_row' => $dataset['header_row'],
             ];
@@ -92,6 +95,7 @@ final class Resolucion1604FamiliarExporter
         if ($converted === false) {
             throw new RuntimeException('No fue posible convertir el TXT a codificación ANSI.');
         }
+
         return $converted;
     }
 }

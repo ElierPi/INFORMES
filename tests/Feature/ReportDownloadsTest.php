@@ -36,6 +36,7 @@ dataset('locked report outputs', [
     'Resolucion1604DusakawiUploader.txtPath' => [Informes\Resolucion1604DusakawiUploader::class, 'txtPath'],
     'Resolucion1604FamiliarCorrectionUploader.txtPath' => [Informes\Resolucion1604FamiliarCorrectionUploader::class, 'txtPath'],
     'Resolucion1604FamiliarUploader.txtPath' => [Informes\Resolucion1604FamiliarUploader::class, 'txtPath'],
+    'Resolucion1604FamiliarUploader.erroresPath' => [Informes\Resolucion1604FamiliarUploader::class, 'erroresPath'],
     'SigiresCronicosUploader.matrizPath' => [Informes\SigiresCronicosUploader::class, 'matrizPath'],
     'SigiresCronicosUploader.txtPath' => [Informes\SigiresCronicosUploader::class, 'txtPath'],
     'SigiresCronicosUploader.zipPath' => [Informes\SigiresCronicosUploader::class, 'zipPath'],

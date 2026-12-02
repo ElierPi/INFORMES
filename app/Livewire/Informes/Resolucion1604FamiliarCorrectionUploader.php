@@ -39,6 +39,23 @@ final class Resolucion1604FamiliarCorrectionUploader extends Component
 
     public array $pendientesManuales = [];
 
+    public string $contratoConfirmado = '';
+
+    public array $ajustesConfirmados = [];
+
+    public function agregarAjuste(int $line = 1, int $field = 15): void
+    {
+        if (count($this->ajustesConfirmados) >= 2000 || $line < 1 || $field < 1 || $field > 39) {
+            return;
+        }
+        $this->ajustesConfirmados[] = ['line' => $line, 'field' => $field, 'value' => ''];
+    }
+
+    public function quitarAjuste(int $index): void
+    {
+        unset($this->ajustesConfirmados[$index]);
+    }
+
     protected function rules(): array
     {
         return [
@@ -75,7 +92,10 @@ final class Resolucion1604FamiliarCorrectionUploader extends Component
             );
             $outputDirectory = Storage::disk('local')->path($folder.'/salida');
 
-            $result = $service->correct($inputPath, $errorsPath, $originalName, $outputDirectory);
+            $result = $service->correct($inputPath, $errorsPath, $originalName, $outputDirectory, [
+                'contract' => trim($this->contratoConfirmado),
+                'records' => $this->ajustesConfirmados,
+            ]);
 
             $this->txtPath = (string) $result['txt_path'];
             $this->txtName = (string) $result['txt_name'];
@@ -91,8 +111,8 @@ final class Resolucion1604FamiliarCorrectionUploader extends Component
 
             $this->corregido = true;
             $this->mensaje = $this->pendientesManuales === []
-                ? 'El informe fue corregido. Las líneas con CUM inexistente fueron excluidas y el nombre original se conservó.'
-                : 'Se aplicaron las reglas conocidas. Hay errores nuevos que requieren revisión antes del cargue.';
+                ? 'Correcciones aplicadas y validación local completada. Conservamos todos los registros; valida nuevamente el TXT en Familiar.'
+                : 'Correcciones aplicadas. Completa los datos pendientes por línea y vuelve a analizar antes del nuevo cargue.';
         } catch (Throwable $exception) {
             report($exception);
             $this->error = 'No fue posible corregir el informe: '.$exception->getMessage();
@@ -145,8 +165,8 @@ final class Resolucion1604FamiliarCorrectionUploader extends Component
             'Generado: '.now()->format('Y-m-d H:i:s'),
             'Total pendientes: '.count($this->pendientesManuales),
             '',
-            'Este archivo contiene únicamente errores que el sistema todavía no sabe corregir automáticamente.',
-            'Puede compartirse para analizar nuevos patrones y crear reglas posteriores.',
+            'Este archivo contiene los datos que aún requieren confirmación y los rechazos que siguen abiertos.',
+            'Los errores atendidos están en la auditoría. La aceptación final debe comprobarse en Familiar.',
             '',
         ];
 
@@ -163,6 +183,8 @@ final class Resolucion1604FamiliarCorrectionUploader extends Component
             $lines[] = 'Nro. formula: '.data_get($item, 'formula', '');
             $lines[] = 'Mensaje de Familiar: '.data_get($item, 'message', '');
             $lines[] = 'Motivo interno: '.data_get($item, 'reason', '');
+            $lines[] = 'Campo por corregir: '.data_get($item, 'field_number', '').' '.data_get($item, 'field_name', '');
+            $lines[] = 'Valor actual: '.data_get($item, 'current_value', '');
             $lines[] = '';
             $lines[] = 'REGISTRO ORIGINAL - 39 CAMPOS:';
 
@@ -185,7 +207,7 @@ final class Resolucion1604FamiliarCorrectionUploader extends Component
     {
         $this->reset([
             'archivoInforme', 'archivoErrores', 'procesando', 'corregido', 'mensaje', 'error',
-            'txtPath', 'txtName', 'resumen', 'auditoria', 'pendientesManuales',
+            'txtPath', 'txtName', 'resumen', 'auditoria', 'pendientesManuales', 'contratoConfirmado', 'ajustesConfirmados',
         ]);
         $this->resetValidation();
     }

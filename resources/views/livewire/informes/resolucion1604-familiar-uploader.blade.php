@@ -4,7 +4,7 @@
             <div class="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
                 <div class="max-w-3xl">
                     <div class="inline-flex rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300">Preparar informe</div>
-                    <h1 class="mt-4 text-3xl font-bold tracking-tight text-neutral-900 dark:text-white">Resolución 1604 · Familiar Colombia · CIDSMA</h1>
+                    <h1 class="mt-4 text-3xl font-bold tracking-tight text-neutral-900 dark:text-white">Resolución 1604 · Familiar Colombia</h1>
                     <p class="mt-2 text-sm leading-6 text-neutral-600 dark:text-neutral-300">
                         Convierte el formato de gestión farmacéutica en TXT ANSI de 39 campos, separado por punto y coma, sin encabezado ni línea vacía final.
                     </p>
@@ -26,7 +26,7 @@
             <form wire:submit="generar" class="space-y-6">
                 <div>
                     <label for="periodo-1604-familiar" class="text-sm font-semibold text-neutral-900 dark:text-white">Período de cargue</label>
-                    <p class="mt-1 text-xs text-neutral-500">El módulo seleccionará automáticamente la hoja del mes indicado.</p>
+                    <p class="mt-1 text-xs text-neutral-500">Selecciona la hoja del mes indicado o una única hoja de datos con los 39 campos.</p>
                     <input id="periodo-1604-familiar" type="month" wire:model="periodo" class="mt-3 w-full rounded-xl border border-neutral-300 bg-white px-4 py-3 text-sm dark:border-neutral-700 dark:bg-neutral-950">
                     @error('periodo') <p class="mt-2 text-sm text-red-600">{{ $message }}</p> @enderror
                 </div>
@@ -43,7 +43,7 @@
 
                 <div class="flex flex-wrap gap-3 border-t border-neutral-200 pt-6 dark:border-neutral-800">
                     <button type="submit" wire:loading.attr="disabled" wire:target="generar,archivo" @disabled(! $archivo) class="rounded-xl bg-emerald-600 px-5 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50">
-                        <span wire:loading.remove wire:target="generar">Validar y generar TXT</span>
+                        <span wire:loading.remove wire:target="generar">Corregir Excel y generar TXT</span>
                         <span wire:loading wire:target="generar">Procesando...</span>
                     </button>
                     @if ($archivo || $generado || $error)
@@ -58,12 +58,13 @@
                 <h2 class="font-bold text-neutral-900 dark:text-white">Reglas automáticas</h2>
                 <ol class="mt-5 space-y-3 text-sm text-neutral-600 dark:text-neutral-300">
                     @foreach ([
-                        'Detecta los 39 campos del portal actual',
-                        'Selecciona la hoja según el período',
-                        'MAICAO → 44430 y LA GUAJIRA → 44',
-                        'Corrige filas de julio sin modalidad: 1 (Cápita)',
+                        'Valida los 39 campos definidos en la guía',
+                        'Contrato y modalidad obligatorios según los datos de tu Excel',
+                        'Valida códigos DANE y presentaciones contra los anexos',
+                        'Nombres en mayúsculas sin tildes y valores monetarios enteros',
                         'Fechas de entrega/solicitud → DD/MM/AAAA HH:MM',
-                        'Fecha de factura → DD/MM/AAAA',
+                        'Entrega en horas y mora en días, según el instructivo',
+                        'Sin pendientes: causa 5 y fecha del pendiente vacía',
                         'Genera TXT ANSI sin encabezado ni línea final',
                     ] as $step)
                         <li class="flex gap-3"><span class="font-bold text-emerald-600">✓</span><span>{{ $step }}</span></li>
@@ -71,13 +72,25 @@
                 </ol>
             </div>
             <div class="rounded-3xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
-                Los campos 37–39 (Número contrato, Lote y Observación) se conservan porque el portal actual los exige, aunque no aparecen en la circular anterior de 36 campos.
+                Guía de 39 campos: contrato y lote son obligatorios. Solo la fecha de entrega del pendiente puede quedar vacía cuando la cantidad pendiente es 0. Los datos faltantes se muestran por fila antes de generar el TXT.
             </div>
         </aside>
     </section>
 
     @if ($mensaje)<div class="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-sm font-medium text-emerald-800">{{ $mensaje }}</div>@endif
     @if ($error)<div class="rounded-2xl border border-red-200 bg-red-50 p-4 text-sm font-medium text-red-800">{{ $error }}</div>@endif
+
+    @if ($erroresPath)
+        <section class="rounded-3xl border border-amber-200 bg-white p-6 shadow-sm dark:border-amber-900 dark:bg-neutral-900">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                    <h2 class="font-bold text-neutral-900 dark:text-white">Reporte de errores y validación</h2>
+                    <p class="mt-1 text-sm text-neutral-500">Descarga el detalle de los errores, las correcciones y las filas afectadas para enviarlo a revisión.</p>
+                </div>
+                <button type="button" wire:click="descargarErrores" wire:loading.attr="disabled" wire:target="descargarErrores" class="rounded-xl bg-amber-600 px-5 py-3 text-sm font-semibold text-white hover:bg-amber-700 disabled:opacity-50">Descargar errores y validación</button>
+            </div>
+        </section>
+    @endif
 
     @if ($resumen !== [])
         <section class="grid gap-4 sm:grid-cols-2 lg:grid-cols-6">

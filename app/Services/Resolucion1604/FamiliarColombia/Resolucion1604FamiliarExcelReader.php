@@ -4,14 +4,19 @@ namespace App\Services\Resolucion1604\FamiliarColombia;
 
 use DateTimeImmutable;
 use DateTimeInterface;
+use Illuminate\Support\Str;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Shared\Date as ExcelDate;
+use PhpOffice\PhpSpreadsheet\Worksheet\Worksheet;
 use RuntimeException;
 use Throwable;
 
 final class Resolucion1604FamiliarExcelReader
 {
     public const FIELD_COUNT = 39;
+
+    /** @var array<string, list<string>>|null */
+    private ?array $municipalityCodesByName = null;
 
     /** @var array<int, string> */
     public const FIELD_NAMES = [
@@ -56,167 +61,357 @@ final class Resolucion1604FamiliarExcelReader
         'OBSERVACION',
     ];
 
-    private const DOCUMENT_TYPES = [
-        'CC', 'TI', 'RC', 'CE', 'PA', 'PE', 'PT', 'MS', 'AS', 'CD', 'NV', 'SC', 'CN',
-    ];
-
-    /**
-     * Contratos confirmados para IPS que requieren completar o corregir
-     * el valor que viene en la plantilla. Para IPS no registradas aquí
-     * se conserva el contrato que trae el Excel.
-     *
-     * @var array<string, string>
-     */
-    private const CONTRACT_BY_NIT = [
-        '901533697' => '2026-170-S', // CIDSMA
-        '900144397' => '2025-125-S', // IPS WAYUU ANASHII
-    ];
-
-    /** @return array<string, mixed> */
+    /** @return array{sheet_name: string, header_row: int, records: array, errors: array, warnings: array} */
     public function read(string $path, string $period): array
     {
         if (! is_file($path)) {
             throw new RuntimeException('No se encontró el Excel que será procesado.');
         }
-
-        $periodDate = DateTimeImmutable::createFromFormat('!Y-m', $period);
-
-        if (! $periodDate instanceof DateTimeImmutable) {
+        $periodDate = $this->parseDate($period, ['Y-m']);
+        if ($periodDate === null || ! preg_match('/^\d{4}-\d{2}$/D', $period)) {
             throw new RuntimeException('El período seleccionado no es válido.');
         }
 
-        // Carga optimizada: primero se consultan solo los nombres de las hojas y
-        // después se abre únicamente la hoja del período solicitado. Esto evita
-        // procesar validaciones, estilos y celdas de meses que no se usarán.
         $reader = IOFactory::createReaderForFile($path);
         $reader->setReadDataOnly(true);
-
         if (method_exists($reader, 'setReadEmptyCells')) {
             $reader->setReadEmptyCells(false);
         }
-
         if (method_exists($reader, 'setIgnoreRowsWithNoCells')) {
             $reader->setIgnoreRowsWithNoCells(true);
         }
-
         $sheetNames = $reader->listWorksheetNames($path);
         $targetSheetName = $this->findPeriodSheetName($sheetNames, $periodDate);
+        $candidates = $targetSheetName !== null ? [$targetSheetName] : array_values(array_filter(
+            $sheetNames,
+            fn (string $name): bool => $this->isGenericDataSheet($name),
+        ));
+        $spreadsheet = null;
+        $worksheet = null;
+        $headerRow = null;
 
-        if ($targetSheetName === null) {
-            throw new RuntimeException(sprintf(
-                'No se encontró una hoja correspondiente a %s %s.',
-                $this->monthName((int) $periodDate->format('n')),
-                $periodDate->format('Y')
-            ));
-        }
+        foreach ($candidates as $candidate) {
+            $reader->setLoadSheetsOnly([$candidate]);
+            $candidateBook = $reader->load($path);
+            $candidateSheet = $candidateBook->getSheetByName($candidate);
+            $candidateHeader = $candidateSheet !== null ? $this->findHeaderRow($candidateSheet) : null;
+            if ($candidateHeader === null) {
+                $candidateBook->disconnectWorksheets();
 
-        $reader->setLoadSheetsOnly([$targetSheetName]);
-        $spreadsheet = $reader->load($path);
-        $worksheet = $spreadsheet->getSheetByName($targetSheetName);
-
-        if ($worksheet === null) {
-            throw new RuntimeException('No fue posible cargar la hoja seleccionada del período.');
-        }
-
-        $headerRow = $this->findHeaderRow($worksheet);
-
-        if ($headerRow === null) {
-            throw new RuntimeException('No se encontró la fila de encabezados de los 39 campos de la Resolución 1604.');
-        }
-
-        $records = [];
-        $errors = [];
-        $warnings = [];
-        $highestRow = $worksheet->getHighestDataRow();
-
-        for ($row = $headerRow + 1; $row <= $highestRow; $row++) {
-            $values = [];
-
-            for ($column = 1; $column <= self::FIELD_COUNT; $column++) {
-                $values[] = $this->readCell($worksheet, $column, $row);
-            }
-
-            if ($this->isEmptyRow($values) || $this->looksLikeSecondaryHeader($values)) {
                 continue;
             }
+            if ($worksheet !== null) {
+                $candidateBook->disconnectWorksheets();
+                $spreadsheet?->disconnectWorksheets();
+                throw new RuntimeException('Hay varias hojas de datos sin período. Nombra la hoja con el mes y año que deseas procesar.');
+            }
+            $spreadsheet = $candidateBook;
+            $worksheet = $candidateSheet;
+            $headerRow = $candidateHeader;
+        }
+        if ($worksheet === null || $headerRow === null) {
+            throw new RuntimeException('No se encontró una hoja de datos de '.$this->monthName((int) $periodDate->format('n')).' '.$periodDate->format('Y').' con los 39 encabezados. Las hojas de ejemplo e instructivos no se procesan.');
+        }
 
-            $record = $this->normalizeRecord($values, $row, $errors, $warnings);
-
-            if ($record !== null) {
+        try {
+            $records = [];
+            $errors = [];
+            $warnings = [];
+            $highestRow = $worksheet->getHighestDataRow();
+            for ($row = $headerRow + 1; $row <= $highestRow; $row++) {
+                $values = [];
+                for ($column = 1; $column <= self::FIELD_COUNT; $column++) {
+                    $values[] = $this->readCell($worksheet, $column, $row);
+                }
+                if ($this->isEmptyRow($values) || $this->findHeaderRowAt($worksheet, $row)) {
+                    continue;
+                }
+                $result = $this->normalize($values, $row);
                 $records[] = [
                     'source_row' => $row,
-                    'values' => $record,
+                    'values' => $result['values'],
+                    ...($result['errors'] !== [] ? ['original_values' => array_map(fn (mixed $value): string => $this->cleanText($value), $values)] : []),
                 ];
+                array_push($errors, ...$result['errors']);
+                array_push($warnings, ...$result['warnings']);
+            }
+            if ($records === []) {
+                throw new RuntimeException('La hoja del período no contiene registros para procesar.');
+            }
+
+            array_push($errors, ...$this->validatePresentationsAcrossRecords($records));
+
+            return ['sheet_name' => $worksheet->getTitle(), 'header_row' => $headerRow,
+                'records' => $records, 'errors' => $errors, 'warnings' => $warnings];
+        } finally {
+            $spreadsheet?->disconnectWorksheets();
+        }
+    }
+
+    /**
+     * @param  array<int, mixed>  $values
+     * @return array{values: array<int, string>, errors: array, warnings: array}
+     */
+    public function normalize(array $values, int $row): array
+    {
+        $warnings = [];
+        $errors = [];
+        $documentType = strtoupper($this->cleanText($values[3] ?? null));
+        if (in_array($documentType, ['CC', 'TI', 'RC', 'CE', 'PA', 'PE', 'PT', 'MS', 'AS', 'CD', 'NV', 'SC', 'CN'], true)) {
+            $values = array_merge(array_slice($values, 0, 3), [''], array_slice($values, 3, 35));
+            $warnings[] = $this->warning($row, 3, '', 'Se normalizó la alineación de la fila. Debes completar la modalidad del contrato.');
+        }
+        $values = array_pad(array_slice($values, 0, self::FIELD_COUNT), self::FIELD_COUNT, '');
+        $record = array_map(fn (mixed $value): string => $this->cleanText($value), $values);
+        $record[0] = $this->normalizeNit($values[0]);
+        $record[2] = $this->normalizeDepartment($values[2]);
+        $record[1] = $this->normalizeMunicipality($values[1], $record[2]);
+        $record[4] = strtoupper($record[4]);
+        $record[5] = $this->numericIdentifier($values[5]);
+        foreach ([6, 33] as $index) {
+            $record[$index] = $this->unaccentedUpper($record[$index]);
+        }
+        $record[8] = $record[8] === '' ? '0' : $this->numericIdentifier($values[8]);
+        $record[9] = strtoupper($record[9]);
+        $record[10] = match ($this->normalizeHeader($record[10])) {
+            'contributivo', 'contributiva' => '1',
+            'subsidiado', 'subsidiada', 'sudsidiado' => '2',
+            default => $record[10],
+        };
+        foreach ([13, 17] as $index) {
+            $record[$index] = trim(preg_replace('/[^A-ZÑ0-9\s]/u', ' ', $this->unaccentedUpper($record[$index])) ?? '');
+            $record[$index] = Str::squish($record[$index]);
+        }
+        $record[16] = $this->normalizePresentation($record[16]);
+        if ($record[16] === 'INHALADOR' && preg_match('/\bAEROSOL\b/', $record[13])) {
+            $record[16] = 'FF001';
+        }
+        $record[15] = preg_replace('/\s+/u', '', $record[15]) ?? $record[15];
+        $record[18] = strtoupper($record[18]);
+        $record[32] = preg_replace('/[\s.,*\/$\-_()]+/u', '', $record[32]) ?? $record[32];
+        foreach ([3, 7, 12, 19, 20, 23, 24, 26, 27, 28, 31, 34, 35] as $index) {
+            $record[$index] = $this->numericText($values[$index]);
+        }
+        if (preg_match('/^(\d+(?:[.,]\d+)?)\s*(?:AÑOS?|ANOS?)$/iu', $this->cleanText($values[7]), $age)) {
+            $record[7] = $this->numericText($age[1]);
+        }
+        $technologyType = config('resolucion1604_familiar_catalogs.presentations.'.$record[16]);
+        if (in_array($technologyType, ['dispositivo', 'apme'], true)) {
+            $record[18] = 'NA';
+        }
+        if ($technologyType === 'dispositivo') {
+            $record[19] = '0';
+        }
+        if ($record[31] === '') {
+            $record[31] = '0';
+        }
+        foreach ([27, 28, 31] as $index) {
+            if ($this->isNonnegativeNumber($record[$index])) {
+                $record[$index] = number_format(round((float) $record[$index]), 0, '.', '');
+            }
+        }
+        foreach ([21, 22, 25] as $index) {
+            $record[$index] = $this->dateText($values[$index], true);
+        }
+        $record[30] = $this->dateText($values[30], false);
+        $request = $this->parseDate($record[21], ['d/m/Y H:i']);
+        $delivery = $this->parseDate($record[22], ['d/m/Y H:i']);
+        if (! is_numeric($values[23])) {
+            $misplacedDelivery = $this->parseDate($this->dateText($values[23], true), ['d/m/Y H:i']);
+            if ($delivery !== null && $misplacedDelivery !== null) {
+                if ($delivery->format('Y-m-d') === $misplacedDelivery->format('Y-m-d')
+                    && $this->isDateWithoutTime($values[22])) {
+                    $record[22] = $misplacedDelivery->format('d/m/Y H:i');
+                    $delivery = $misplacedDelivery;
+                    $warnings[] = $this->warning($row, 22, $this->cleanText($values[22]),
+                        'Se normalizó la hora de entrega desde la fecha completa recibida en TIEMPO_ENTREGA; ambas fechas coinciden.');
+                } elseif ($delivery->format('Y-m-d') !== $misplacedDelivery->format('Y-m-d')) {
+                    $warnings[] = $this->warning($row, 22, $this->cleanText($values[22]),
+                        'Conflicto de fechas: FECHA_ENTREGA indica '.$delivery->format('d/m/Y').' y TIEMPO_ENTREGA contiene '.$misplacedDelivery->format('d/m/Y H:i').'. Debes confirmar la fecha real.');
+                }
+            }
+        }
+        if ($request !== null && $delivery !== null && $delivery >= $request) {
+            $seconds = $delivery->getTimestamp() - $request->getTimestamp();
+            $record[23] = $this->formatNumber($seconds / 3600);
+            $record[26] = $this->formatNumber($seconds / 86400);
+        }
+        if ($record[24] === '0') {
+            $record[25] = '';
+            $record[38] = '5';
+        } elseif ($this->isNonnegativeNumber($record[24]) && (float) $record[24] > 0) {
+            if ($record[25] === '' && $delivery !== null) {
+                $record[25] = $record[22];
+            }
+        }
+        foreach ($record as $index => $value) {
+            $original = $this->cleanText($values[$index]);
+            if ($value !== $original) {
+                $warnings[] = $this->warning($row, $index, $original, 'Se normalizó automáticamente según la guía: '.($value === '' ? '(vacío)' : $value).'.');
+            }
+        }
+        $this->validateRecord($record, $row, $errors);
+
+        return ['values' => $record, 'errors' => $errors, 'warnings' => $warnings];
+    }
+
+    /**
+     * @param  array<int, string>  $record
+     * @param  array<int, array<string, mixed>>  $errors
+     */
+    private function validateRecord(array $record, int $row, array &$errors): void
+    {
+        foreach ($record as $index => $value) {
+            if ($index !== 25 && $value === '') {
+                $errors[] = $this->error($row, $index, $value, 'El campo es obligatorio según la guía.');
+            }
+        }
+        foreach ([0, 5, 8, 27, 28, 31] as $index) {
+            if ($record[$index] !== '' && ! ctype_digit($record[$index])) {
+                $errors[] = $this->error($row, $index, $record[$index], 'Debe contener únicamente números enteros sin separadores.');
+            }
+        }
+        foreach ([7, 19, 20, 23, 24, 26] as $index) {
+            if ($record[$index] !== '' && ! $this->isNonnegativeNumber($record[$index])) {
+                $errors[] = $this->error($row, $index, $record[$index], 'Debe contener un número mayor o igual a cero.');
+            }
+        }
+        $municipalities = config('resolucion1604_familiar_catalogs.municipalities', []);
+        $departments = config('resolucion1604_familiar_catalogs.departments', []);
+        if (! preg_match('/^\d{5}$/', $record[1]) || ! isset($municipalities[$record[1]])) {
+            $errors[] = $this->error($row, 1, $record[1], 'Debe ser un código DANE de municipio de 5 dígitos incluido en la guía.');
+        }
+        if (! preg_match('/^\d{2}$/', $record[2]) || ! isset($departments[$record[2]])) {
+            $errors[] = $this->error($row, 2, $record[2], 'Debe ser un código DANE de departamento de 2 dígitos incluido en la guía.');
+        } elseif (substr($record[1], 0, 2) !== $record[2]) {
+            $errors[] = $this->error($row, 2, $record[2], 'El departamento debe coincidir con los primeros 2 dígitos del municipio.');
+        }
+        foreach ([3 => ['1', '2', '3', '4', '5'], 10 => ['1', '2'], 12 => ['1', '2'], 34 => ['1', '2', '3'], 35 => ['1', '2', '3']] as $index => $allowed) {
+            if ($record[$index] !== '' && ! in_array($record[$index], $allowed, true)) {
+                $errors[] = $this->error($row, $index, $record[$index], 'Valores permitidos según la guía: '.implode(', ', $allowed).'.');
+            }
+        }
+        if ($record[4] !== '' && ! preg_match('/^[A-Z]{2}$/', $record[4])) {
+            $errors[] = $this->error($row, 4, $record[4], 'El tipo de documento debe tener 2 letras sin agregados.');
+        }
+        if ($record[32] !== '' && ! preg_match('/^[A-Za-z0-9]+$/', $record[32])) {
+            $errors[] = $this->error($row, 32, $record[32], 'El registro médico debe ser alfanumérico sin agregados.');
+        }
+        foreach ([9, 11, 14, 15, 18, 29, 36, 37] as $index) {
+            if ($record[$index] !== '' && ! preg_match('/^[A-Za-z0-9-]+$/D', $record[$index])) {
+                $message = $index === 9 && preg_match('/[\/|,;]/', $record[$index])
+                    ? 'Se recibieron varios diagnósticos. Debes indicar únicamente el diagnóstico principal; no se selecciona uno automáticamente.'
+                    : 'Debe contener un código alfanumérico sin agregados; se admite el guion del código o contrato.';
+                $errors[] = $this->error($row, $index, $record[$index], $message);
+            }
+        }
+        $technologyType = config('resolucion1604_familiar_catalogs.presentations.'.$record[16]);
+        if ($technologyType === null) {
+            $errors[] = $this->error($row, 16, $record[16], 'Debes indicar el código del anexo o su descripción exacta. Cápsula e inhalador sin especificar el tipo no identifican una presentación única.');
+        }
+        if ($technologyType === 'medicamento' && $record[14] !== '' && ! preg_match('/^\d+-\d+$/D', $record[14])) {
+            $errors[] = $this->error($row, 14, $record[14], 'Verifica el CUM completo del medicamento, incluido el consecutivo después del guion. No se puede deducir del nombre.');
+        }
+        if (in_array($technologyType, ['dispositivo', 'apme'], true) && $record[18] !== 'NA') {
+            $errors[] = $this->error($row, 18, $record[18], 'Para tecnologías distintas de medicamentos el ATC debe ser NA.');
+        }
+        if ($technologyType === 'dispositivo' && $record[19] !== '0') {
+            $errors[] = $this->error($row, 19, $record[19], 'Para dispositivos médicos la dosis diaria debe ser 0.');
+        }
+        $request = $this->parseDate($record[21], ['d/m/Y H:i']);
+        $delivery = $this->parseDate($record[22], ['d/m/Y H:i']);
+        foreach ([21, 22, 30] as $index) {
+            $format = $index === 30 ? 'd/m/Y' : 'd/m/Y H:i';
+            if ($record[$index] !== '' && $this->parseDate($record[$index], [$format]) === null) {
+                $errors[] = $this->error($row, $index, $record[$index], 'Fecha inválida. Formato requerido: '.($index === 30 ? 'DD/MM/AAAA' : 'DD/MM/AAAA HH:MM').'.');
+            }
+        }
+        if ($request !== null && $delivery !== null && $delivery < $request) {
+            $errors[] = $this->error($row, 22, $record[22], 'La entrega no puede ser anterior a la solicitud.');
+        }
+        $invoice = $this->parseDate($record[30], ['d/m/Y']);
+        if ($invoice !== null && $delivery !== null && $invoice->format('Y') > $delivery->format('Y')) {
+            $errors[] = $this->error($row, 30, $record[30], 'La factura corresponde a un año posterior a la entrega. Confirma la fecha real de la factura.');
+        }
+        if ($this->isNonnegativeNumber($record[24]) && $this->isNonnegativeNumber($record[20]) && (float) $record[24] > (float) $record[20]) {
+            $errors[] = $this->error($row, 24, $record[24], 'La cantidad pendiente no puede superar la cantidad prescrita.');
+        }
+        if ($this->isNonnegativeNumber($record[24]) && (float) $record[24] > 0) {
+            if ($this->parseDate($record[25], ['d/m/Y H:i']) === null || $record[25] !== $record[22]) {
+                $errors[] = $this->error($row, 25, $record[25], 'Con pendientes, la fecha es obligatoria y debe coincidir con la fecha de entrega.');
+            }
+            if (! in_array($record[38], ['1', '2', '3', '4'], true)) {
+                $errors[] = $this->error($row, 38, $record[38], 'Con pendientes debes indicar la causa: 1 desabastecimiento, 2 calidad, 3 logística o 4 financiera.');
+            }
+        }
+    }
+
+    /**
+     * @param  array<int, array{source_row: int, values: array<int, string>}>  $records
+     * @return array<int, array<string, mixed>>
+     */
+    public function validatePresentationsAcrossRecords(array $records): array
+    {
+        $presentations = [];
+        foreach ($records as $record) {
+            $values = $record['values'];
+            if ($values[14] !== '' && config('resolucion1604_familiar_catalogs.presentations.'.$values[16]) === 'medicamento') {
+                $presentations[$values[14]][$values[16]] = true;
+            }
+        }
+        $errors = [];
+        foreach ($records as $record) {
+            $values = $record['values'];
+            if (count($presentations[$values[14]] ?? []) > 1) {
+                $errors[] = $this->error($record['source_row'], 14, $values[14],
+                    'El mismo CUM se utiliza con presentaciones farmacéuticas distintas en este archivo. Confirma el CUM y la presentación del producto dispensado.');
             }
         }
 
-        if ($records === []) {
-            throw new RuntimeException('La hoja del período no contiene registros válidos para procesar.');
-        }
-
-        return [
-            'sheet_name' => $worksheet->getTitle(),
-            'header_row' => $headerRow,
-            'records' => $records,
-            'errors' => $errors,
-            'warnings' => $warnings,
-        ];
+        return $errors;
     }
 
     /** @param array<int, string> $sheetNames */
     private function findPeriodSheetName(array $sheetNames, DateTimeImmutable $period): ?string
     {
-        $targetMonth = (int) $period->format('n');
-        $targetYear = $period->format('Y');
-        $month = $this->normalizeHeader($this->monthName($targetMonth));
-
-        foreach ($sheetNames as $sheetName) {
-            $normalized = $this->normalizeHeader($sheetName);
-            if (str_contains($normalized, $targetYear) && str_contains($normalized, $month)) {
-                return $sheetName;
-            }
-        }
-
-        return count($sheetNames) === 1 ? $sheetNames[0] : null;
-    }
-
-    private function findPeriodSheet($spreadsheet, DateTimeImmutable $period): mixed
-    {
-        $targetMonth = (int) $period->format('n');
-        $targetYear = $period->format('Y');
-
-        foreach ($spreadsheet->getWorksheetIterator() as $worksheet) {
-            $title = $this->normalizeHeader($worksheet->getTitle());
-
-            if (! str_contains($title, $targetYear)) {
+        $month = $this->normalizeHeader($this->monthName((int) $period->format('n')));
+        $matches = [];
+        foreach ($sheetNames as $name) {
+            $normalized = $this->normalizeHeader($name);
+            if (preg_match('/ejemplo|instructivo/', $normalized)) {
                 continue;
             }
+            if (preg_match('/\b'.$month.'\b/', $normalized)
+                && (! preg_match('/\b\d{4}\b/', $normalized) || preg_match('/\b'.$period->format('Y').'\b/', $normalized))) {
+                $matches[] = $name;
+            }
+        }
+        if (count($matches) > 1) {
+            throw new RuntimeException('Hay varias hojas para el período seleccionado. Deja una única hoja de datos para ese mes y año.');
+        }
 
-            $month = $this->monthName($targetMonth);
-            if (str_contains($title, $this->normalizeHeader($month))) {
-                return $worksheet;
+        return $matches[0] ?? null;
+    }
+
+    private function isGenericDataSheet(string $name): bool
+    {
+        $normalized = $this->normalizeHeader($name);
+        if (preg_match('/ejemplo|instructivo|\b20\d{2}\b/', $normalized)) {
+            return false;
+        }
+        foreach (range(1, 12) as $month) {
+            if (preg_match('/\b'.$this->normalizeHeader($this->monthName($month)).'\b/', $normalized)) {
+                return false;
             }
         }
 
-        if ($spreadsheet->getSheetCount() === 1) {
-            return $spreadsheet->getSheet(0);
-        }
-
-        return null;
+        return ! in_array($normalized, ['dane', 'forma farmaceutica', 'dispositivos medicos e insumos', 'apme'], true);
     }
 
-    private function findHeaderRow($worksheet): ?int
+    private function findHeaderRow(Worksheet $worksheet): ?int
     {
-        $limit = min(30, $worksheet->getHighestDataRow());
-
-        for ($row = 1; $row <= $limit; $row++) {
-            $first = $this->normalizeHeader((string) $worksheet->getCell([1, $row])->getFormattedValue());
-            $fifth = $this->normalizeHeader((string) $worksheet->getCell([5, $row])->getFormattedValue());
-            $last = $this->normalizeHeader((string) $worksheet->getCell([39, $row])->getFormattedValue());
-
-            if ($first === 'nit'
-                && str_contains($fifth, 'tipo documento')
-                && (str_contains($last, 'observ') || $last === 'observacion')) {
+        for ($row = 1; $row <= min(30, $worksheet->getHighestDataRow()); $row++) {
+            if ($this->findHeaderRowAt($worksheet, $row)) {
                 return $row;
             }
         }
@@ -224,271 +419,44 @@ final class Resolucion1604FamiliarExcelReader
         return null;
     }
 
-    /**
-     * @param array<int, mixed> $values
-     * @param array<int, array<string, mixed>> $errors
-     * @param array<int, array<string, mixed>> $warnings
-     * @return array<int, string>|null
-     */
-    private function normalizeRecord(array $values, int $row, array &$errors, array &$warnings): ?array
+    private function findHeaderRowAt(Worksheet $worksheet, int $row): bool
     {
-        $nit = $this->normalizeNit($values[0] ?? null);
-
-        if ($nit === '') {
-            return null;
+        if ($this->normalizeHeader((string) $worksheet->getCell([1, $row])->getValue()) !== 'nit') {
+            return false;
         }
-
-        // La plantilla de JULIO 2026 trae 38 datos efectivos: falta la modalidad
-        // y TIPO_DOCUMENTO quedó desplazado a la columna 4. En ese caso se inserta
-        // 1 (Cápita), coherente con los demás meses del mismo archivo.
-        $possibleDocumentType = strtoupper($this->cleanText($values[3] ?? null));
-        if (in_array($possibleDocumentType, self::DOCUMENT_TYPES, true)) {
-            $values = array_values(array_merge(
-                array_slice($values, 0, 3),
-                [1],
-                array_slice($values, 3, 35)
-            ));
-            $values = array_pad($values, self::FIELD_COUNT, '');
-            $warnings[] = $this->warning(
-                $row,
-                'MODALIDAD_CONTRATO',
-                '',
-                'La fila venía desplazada sin modalidad. Se asignó automáticamente 1 (Cápita).'
-            );
-        }
-
-        $municipioOriginal = $this->cleanText($values[1] ?? null);
-        $departamentoOriginal = $this->cleanText($values[2] ?? null);
-        $municipio = $this->normalizeMunicipality($municipioOriginal);
-        $departamento = $this->normalizeDepartment($departamentoOriginal);
-
-        if ($municipio !== $this->digitsOnly($municipioOriginal) && $municipioOriginal !== $municipio) {
-            $warnings[] = $this->warning($row, 'MUNICIPIO', $municipioOriginal, 'Se normalizó a código DANE '.$municipio.'.');
-        }
-        if ($departamento !== $this->digitsOnly($departamentoOriginal) && $departamentoOriginal !== $departamento) {
-            $warnings[] = $this->warning($row, 'DEPARTAMENTO', $departamentoOriginal, 'Se normalizó a código DANE '.$departamento.'.');
-        }
-
-        $record = [
-            $nit,
-            $municipio,
-            $departamento,
-            $this->numericText($values[3] ?? null),
-            strtoupper($this->cleanText($values[4] ?? null)),
-            $this->cleanIdentifier($values[5] ?? null),
-            $this->cleanText($values[6] ?? null),
-            $this->numericText($values[7] ?? null),
-            $this->digitsOnly($values[8] ?? null),
-            strtoupper($this->cleanText($values[9] ?? null)),
-            $this->normalizeRegime($values[10] ?? null),
-            $this->cleanText($values[11] ?? null),
-            $this->numericText($values[12] ?? null),
-            $this->cleanTechnology($values[13] ?? null),
-            $this->cleanText($values[14] ?? null),
-            $this->cleanText($values[15] ?? null),
-            $this->cleanText($values[16] ?? null),
-            $this->cleanText($values[17] ?? null),
-            strtoupper($this->cleanText($values[18] ?? null)),
-            $this->numericText($values[19] ?? null),
-            $this->numericText($values[20] ?? null),
-            $this->dateTimeText($values[21] ?? null),
-            $this->dateTimeText($values[22] ?? null),
-            $this->normalizeDeliveryTime($values[21] ?? null, $values[22] ?? null, $values[23] ?? null),
-            $this->numericText($values[24] ?? null),
-            $this->pendingDateText($values[25] ?? null),
-            $this->numericText($values[26] ?? null),
-            $this->numericText($values[27] ?? null),
-            $this->numericText($values[28] ?? null),
-            $this->cleanText($values[29] ?? null),
-            $this->dateText($values[30] ?? null),
-            $this->numericText($values[31] ?? null),
-            $this->cleanText($values[32] ?? null),
-            $this->cleanText($values[33] ?? null),
-            $this->normalizePqrsTutela($values[34] ?? null),
-            $this->numericText($values[35] ?? null),
-            $this->cleanText($values[36] ?? null),
-            $this->cleanText($values[37] ?? null),
-            $this->cleanText($values[38] ?? null),
+        $aliases = [
+            3 => ['modalidad del contrato'], 7 => ['edad afiliado ano'],
+            8 => ['telefonos y o celular usuario', 'telefonos y o celular'],
+            9 => ['codigo dx principal'],
+            11 => ['nro formula autorizacion id de entrega', 'nro formula'],
+            12 => ['financiamiento de la tecnologia'],
+            13 => ['nombre tecnologia medicamento apme dispositivomedico insumo'],
+            14 => ['cum expediente sanitario'], 15 => ['registro sanitario o permisosanitario'],
+            18 => ['atc aplica solo en medicamentos'], 19 => ['dosis diaria definida ddd'],
+            23 => ['tiempo de entrega del medicamento horas dias', 'tiempo de entrega del medicamento'],
+            29 => ['no de factura'], 31 => ['cuota moderadora copago'],
+            33 => ['nombre y apellidos del medico'], 34 => ['observaciones para pqrs tutela'],
+            35 => ['tipo de dispensacion'], 36 => ['numero de contrato', 'contrato'],
+            38 => ['observaciones relacionadas a los pendientes'],
         ];
-
-        // El módulo es multi-IPS. Solo se aplica un contrato conocido cuando
-        // el NIT identifica una IPS configurada; para cualquier otra IPS se
-        // conserva el contrato recibido en el Excel.
-        $configuredContract = self::CONTRACT_BY_NIT[$record[0]] ?? null;
-        if ($configuredContract !== null && strtoupper($record[36]) !== $configuredContract) {
-            $originalContract = $record[36];
-            $record[36] = $configuredContract;
-            $warnings[] = $this->warning(
-                $row,
-                'NUMERO_CONTRATO',
-                $originalContract,
-                'Se normalizó el contrato según la IPS identificada por el NIT '.$record[0].': '.$configuredContract.'.'
-            );
-        } else {
-            $record[36] = strtoupper($record[36]);
-        }
-
-        // Si no existe cantidad pendiente, Familiar exige FECHA_ENTREGA_PENDIENTE vacía.
-        if ($record[24] === '' && $record[25] === '') {
-            $record[24] = '0';
-            $record[26] = '0';
-        }
-
-        $pendingQuantity = $this->toFloat($record[24]);
-        if ($pendingQuantity !== null && abs($pendingQuantity) < 0.000001) {
-            if ($record[25] !== '') {
-                $warnings[] = $this->warning(
-                    $row,
-                    'FECHA_ENTREGA_PENDIENTE',
-                    $record[25],
-                    'CANTIDAD_PENDIENTE es 0; se dejó FECHA_ENTREGA_PENDIENTE vacía automáticamente.'
-                );
-            }
-            $record[25] = '';
-            $record[26] = '0';
-        }
-
-        // 3) COSTO_TOTAL debe corresponder a cantidad entregada × costo unitario.
-        // Cantidad entregada = cantidad prescrita - cantidad pendiente.
-        $prescribedQuantity = $this->toFloat($record[20]);
-        $unitCost = $this->toFloat($record[27]);
-        if ($prescribedQuantity !== null && $pendingQuantity !== null && $unitCost !== null) {
-            $deliveredQuantity = max(0.0, $prescribedQuantity - $pendingQuantity);
-            $expectedTotal = $deliveredQuantity * $unitCost;
-            $expectedTotalText = $this->formatNumber($expectedTotal);
-
-            if ($record[28] !== $expectedTotalText) {
-                $originalTotal = $record[28];
-                $record[28] = $expectedTotalText;
-                $warnings[] = $this->warning(
-                    $row,
-                    'COSTO_TOTAL',
-                    $originalTotal,
-                    'Se recalculó automáticamente como cantidad entregada × costo unitario: '.$expectedTotalText.'.'
-                );
+        foreach (self::FIELD_NAMES as $index => $fieldName) {
+            $header = $this->normalizeHeader((string) $worksheet->getCell([$index + 1, $row])->getValue());
+            if (! in_array($header, [$this->normalizeHeader($fieldName), ...($aliases[$index] ?? [])], true)) {
+                return false;
             }
         }
 
-        $this->validateRecord($record, $row, $errors, $warnings);
-
-        return $record;
+        return true;
     }
 
-    /**
-     * @param array<int, string> $record
-     * @param array<int, array<string, mixed>> $errors
-     * @param array<int, array<string, mixed>> $warnings
-     */
-    private function validateRecord(array $record, int $row, array &$errors, array &$warnings): void
-    {
-        $this->requiredNumeric($record, 0, $row, $errors);
-
-        if (! preg_match('/^\d{5}$/', $record[1])) {
-            $errors[] = $this->error($row, 1, $record[1], 'Debe contener el código DANE de municipio de 5 dígitos.');
-        }
-        if (! preg_match('/^\d{2}$/', $record[2])) {
-            $errors[] = $this->error($row, 2, $record[2], 'Debe contener el código DANE de departamento de 2 dígitos.');
-        }
-        if (! in_array($record[3], ['1', '2', '3', '4', '5'], true)) {
-            $errors[] = $this->error($row, 3, $record[3], 'La modalidad debe ser 1, 2, 3, 4 o 5.');
-        }
-        if ($record[4] === '' || strlen($record[4]) !== 2) {
-            $errors[] = $this->error($row, 4, $record[4], 'El tipo de documento debe tener 2 caracteres.');
-        }
-        foreach ([5, 6, 7, 9, 13] as $index) {
-            if ($record[$index] === '') {
-                $errors[] = $this->error($row, $index, '', 'El campo obligatorio está vacío.');
-            }
-        }
-        if ($record[11] === '') {
-            $warnings[] = $this->warning(
-                $row,
-                'NRO_FORMULA',
-                '',
-                'La IPS no suministró número de fórmula/autorización/ID de entrega; se conserva vacío sin inventar información.'
-            );
-        }
-
-        if (! in_array($record[10], ['1', '2'], true)) {
-            $errors[] = $this->error($row, 10, $record[10], 'El régimen debe ser 1 (Contributivo) o 2 (Subsidiado).');
-        }
-        if (! in_array($record[12], ['1', '2'], true)) {
-            $errors[] = $this->error($row, 12, $record[12], 'El financiamiento debe ser 1 (PBSUPC) o 2 (NOPBSUPC).');
-        }
-        if (! in_array($record[34], ['1', '2', '3'], true)) {
-            $errors[] = $this->error($row, 34, $record[34], 'Debe ser 1 (PQRD), 2 (Tutela) o 3 (No aplica).');
-        }
-        if (! in_array($record[35], ['1', '2', '3'], true)) {
-            $errors[] = $this->error($row, 35, $record[35], 'Debe ser 1 (Hospitalaria), 2 (Intramural) o 3 (Extramural).');
-        }
-
-        foreach ([19, 20, 23, 24, 26, 27, 28, 31] as $index) {
-            if ($record[$index] !== '' && ! is_numeric(str_replace(',', '.', $record[$index]))) {
-                $errors[] = $this->error($row, $index, $record[$index], 'Debe contener un valor numérico.');
-            }
-        }
-
-        if ($record[8] === '') {
-            $warnings[] = $this->warning($row, 'TELEFONO_AFILIADO', '', 'El teléfono está vacío; se conserva para validar contra la plataforma.');
-        }
-        foreach ([36, 37, 38] as $index) {
-            if ($record[$index] === '') {
-                $warnings[] = $this->warning(
-                    $row,
-                    self::FIELD_NAMES[$index],
-                    '',
-                    'El portal actual incluye este campo adicional, pero el instructivo entregado no define su obligatoriedad.'
-                );
-            }
-        }
-    }
-
-    private function requiredNumeric(array $record, int $index, int $row, array &$errors): void
-    {
-        if ($record[$index] === '' || ! ctype_digit($record[$index])) {
-            $errors[] = $this->error($row, $index, $record[$index], 'Debe contener un valor numérico obligatorio.');
-        }
-    }
-
-    /** @return array<string, mixed> */
-    private function error(int $row, int $fieldIndex, string $value, string $message): array
-    {
-        return [
-            'source_row' => $row,
-            'field_number' => $fieldIndex + 1,
-            'field_name' => self::FIELD_NAMES[$fieldIndex],
-            'value' => $value,
-            'message' => $message,
-            'severity' => 'error',
-        ];
-    }
-
-    /** @return array<string, mixed> */
-    private function warning(int $row, string $field, string $value, string $message): array
-    {
-        return [
-            'source_row' => $row,
-            'field_name' => $field,
-            'value' => $value,
-            'message' => $message,
-            'severity' => 'warning',
-        ];
-    }
-
-    private function readCell($worksheet, int $column, int $row): mixed
+    private function readCell(Worksheet $worksheet, int $column, int $row): mixed
     {
         $cell = $worksheet->getCell([$column, $row]);
-        $value = $cell->getValue();
-
-        if (is_string($value) && str_starts_with($value, '=')) {
-            try {
-                return $cell->getCalculatedValue();
-            } catch (Throwable) {
-                return $cell->getFormattedValue();
-            }
+        try {
+            return $cell->isFormula() ? $cell->getCalculatedValue() : $cell->getValue();
+        } catch (Throwable) {
+            return $cell->getValue();
         }
-
-        return $value;
     }
 
     /** @param array<int, mixed> $values */
@@ -499,275 +467,197 @@ final class Resolucion1604FamiliarExcelReader
                 return false;
             }
         }
+
         return true;
-    }
-
-    /** @param array<int, mixed> $values */
-    private function looksLikeSecondaryHeader(array $values): bool
-    {
-        $first = $this->normalizeHeader((string) ($values[0] ?? ''));
-        $second = $this->normalizeHeader((string) ($values[1] ?? ''));
-        $fourth = $this->normalizeHeader((string) ($values[3] ?? ''));
-
-        return $first === 'nit'
-            || $first === 'municipio'
-            || $second === 'municipio'
-            || str_contains($fourth, 'tipo documento');
-    }
-
-    private function normalizeMunicipality(mixed $value): string
-    {
-        $text = $this->cleanText($value);
-        $digits = $this->digitsOnly($text);
-        if (strlen($digits) === 5) {
-            return $digits;
-        }
-
-        return match ($this->normalizeHeader($text)) {
-            'maicao' => '44430',
-            default => $digits,
-        };
     }
 
     private function normalizeDepartment(mixed $value): string
     {
         $text = $this->cleanText($value);
-        $digits = $this->digitsOnly($text);
-        if (strlen($digits) === 2) {
-            return $digits;
+        if (ctype_digit($text) && strlen($text) <= 2) {
+            return str_pad($text, 2, '0', STR_PAD_LEFT);
+        }
+        $normalized = $this->normalizeHeader($text);
+        if ($normalized === 'guajira') {
+            $normalized = 'la guajira';
+        }
+        foreach (config('resolucion1604_familiar_catalogs.departments', []) as $code => $name) {
+            if ($normalized === $this->normalizeHeader($name)) {
+                return str_pad((string) $code, 2, '0', STR_PAD_LEFT);
+            }
         }
 
-        return match ($this->normalizeHeader($text)) {
-            'la guajira', 'guajira' => '44',
-            default => $digits,
-        };
+        return $text;
     }
 
-    private function pendingDateText(mixed $value): string
+    private function normalizeMunicipality(mixed $value, string $department): string
     {
-        $text = trim((string) ($value ?? ''));
-        if ($text === '' || $text === '0' || $text === '0.0') {
-            return '';
+        $text = $this->cleanText($value);
+        if (ctype_digit($text) && strlen($text) <= 5) {
+            return str_pad($text, 5, '0', STR_PAD_LEFT);
         }
-        return $this->dateTimeText($value);
+        if ($this->municipalityCodesByName === null) {
+            $this->municipalityCodesByName = [];
+            foreach (config('resolucion1604_familiar_catalogs.municipalities', []) as $code => $name) {
+                $this->municipalityCodesByName[$this->normalizeHeader($name)][] = str_pad((string) $code, 5, '0', STR_PAD_LEFT);
+            }
+        }
+        $matches = array_values(array_filter(
+            $this->municipalityCodesByName[$this->normalizeHeader($text)] ?? [],
+            static fn (string $code): bool => $department === '' || substr($code, 0, 2) === $department,
+        ));
+
+        return count($matches) === 1 ? $matches[0] : $text;
     }
 
-    private function dateTimeText(mixed $value): string
+    private function normalizePresentation(string $value): string
     {
-        if ($value instanceof DateTimeInterface) {
-            return $value->format('d/m/Y H:i');
+        $code = strtoupper($value);
+        if (config('resolucion1604_familiar_catalogs.presentations.'.$code) !== null) {
+            return $code;
         }
-
-        if (is_numeric($value) && (float) $value > 1000) {
-            try {
-                return ExcelDate::excelToDateTimeObject((float) $value)->format('d/m/Y H:i');
-            } catch (Throwable) {
-                // Continue with textual parsing.
+        $name = $this->normalizeHeader($value);
+        $alias = config('resolucion1604_familiar_catalogs.presentation_aliases.'.$name);
+        if (is_string($alias)) {
+            return $alias;
+        }
+        $matches = [];
+        foreach (config('resolucion1604_familiar_catalogs.presentation_names', []) as $candidate => $description) {
+            $label = trim(explode('(', $description, 2)[0]);
+            if ($name === $this->normalizeHeader($label)) {
+                $matches[] = $candidate;
             }
         }
 
-        $text = trim((string) ($value ?? ''));
-        if ($text === '' || $text === '0') {
-            return $text;
-        }
-        $text = preg_replace_callback(
-            '/\s+(a\.?\s*m\.?|p\.?\s*m\.?)$/iu',
-            static fn (array $matches): string => str_starts_with(strtolower($matches[1]), 'p') ? ' PM' : ' AM',
-            $text
-        ) ?? $text;
-
-        foreach (['d-m-Y h:i A', 'd/m/Y h:i A', 'd-m-Y H:i', 'd/m/Y H:i', 'd-m-Y G:i', 'd/m/Y G:i', 'Y-m-d H:i:s', 'Y-m-d H:i'] as $format) {
-            $date = DateTimeImmutable::createFromFormat('!'.$format, $text);
-            if ($date instanceof DateTimeImmutable) {
-                return $date->format('d/m/Y H:i');
-            }
-        }
-
-        try {
-            return (new DateTimeImmutable($text))->format('d/m/Y H:i');
-        } catch (Throwable) {
-            return $this->cleanText($text);
-        }
+        return count($matches) === 1 ? $matches[0] : $code;
     }
 
-    private function dateText(mixed $value): string
+    private function isDateWithoutTime(mixed $value): bool
     {
-        if ($value instanceof DateTimeInterface) {
-            return $value->format('d/m/Y');
+        if (is_numeric($value)) {
+            return (float) $value > 1000 && floor((float) $value) === (float) $value;
         }
-        if (is_numeric($value) && (float) $value > 1000) {
-            try {
-                return ExcelDate::excelToDateTimeObject((float) $value)->format('d/m/Y');
-            } catch (Throwable) {
-                // Continue.
-            }
-        }
-        $text = trim((string) ($value ?? ''));
-        if ($text === '' || $text === '0') {
-            return $text;
-        }
-        foreach (['d-m-Y', 'd/m/Y', 'Y-m-d'] as $format) {
-            $date = DateTimeImmutable::createFromFormat('!'.$format, substr($text, 0, 10));
-            if ($date instanceof DateTimeImmutable) {
-                return $date->format('d/m/Y');
-            }
-        }
-        try {
-            return (new DateTimeImmutable($text))->format('d/m/Y');
-        } catch (Throwable) {
-            return $this->cleanText($text);
-        }
+
+        return $this->parseDate($this->cleanText($value), ['d/m/Y', 'd-m-Y', 'Y-m-d']) !== null;
     }
 
     private function normalizeNit(mixed $value): string
     {
-        $text = $this->cleanText($value);
-
-        // Si el NIT viene con dígito de verificación (ej. 900144397-1),
-        // Familiar Colombia trabaja con el NIT base.
+        $text = preg_replace('/[.\s]+/', '', $this->cleanText($value)) ?? '';
         if (preg_match('/^(\d+)-\d$/', $text, $match)) {
             return $match[1];
         }
 
-        return $this->digitsOnly($value);
-    }
-
-    private function normalizeRegime(mixed $value): string
-    {
-        $text = strtoupper($this->cleanText($value));
-        $normalized = preg_replace('/[^A-Z0-9]+/', '', $text) ?? $text;
-
-        if (in_array($normalized, ['1', 'CONTRIBUTIVO', 'CONTRIBUTIVA'], true)) {
-            return '1';
-        }
-
-        // Se incluye SUDSIDIADO porque aparece así en plantillas reales de IPS.
-        if (in_array($normalized, ['2', 'SUBSIDIADO', 'SUBSIDIADA', 'SUDSIDIADO'], true)) {
-            return '2';
-        }
-
-        return $this->numericText($value);
-    }
-
-    private function normalizePqrsTutela(mixed $value): string
-    {
-        $text = $this->numericText($value);
-
-        // En ausencia de PQRD/Tutela, el catálogo del módulo usa 3 = No aplica.
-        return $text === '' ? '3' : $text;
-    }
-
-    private function normalizeDeliveryTime(mixed $request, mixed $delivery, mixed $value): string
-    {
-        $text = $this->numericText($value);
-
-        // Algunas IPS exportan por error la fecha de entrega en la columna
-        // TIEMPO_ENTREGA. Si los tres seriales son la misma fecha de Excel,
-        // la entrega fue el mismo día y el tiempo correcto es 0.
-        if (is_numeric($request) && is_numeric($delivery) && is_numeric($value)) {
-            $requestNumber = (float) $request;
-            $deliveryNumber = (float) $delivery;
-            $valueNumber = (float) $value;
-
-            if ($requestNumber > 1000
-                && abs($requestNumber - $deliveryNumber) < 0.000001
-                && abs($deliveryNumber - $valueNumber) < 0.000001) {
-                return '0';
-            }
-        }
-
         return $text;
     }
 
-    private function cleanTechnology(mixed $value): string
+    private function numericIdentifier(mixed $value): string
     {
-        $text = $this->cleanText($value);
-        return trim(str_replace([',', ';'], ' ', $text));
+        return preg_replace('/[\s.,*\/$\-_()]+/u', '', $this->cleanText($value)) ?? '';
+    }
+
+    private function unaccentedUpper(string $value): string
+    {
+        return strtr(mb_strtoupper($value, 'UTF-8'), ['Á' => 'A', 'É' => 'E', 'Í' => 'I', 'Ó' => 'O', 'Ú' => 'U', 'Ü' => 'U']);
     }
 
     private function cleanText(mixed $value): string
     {
-        if ($value === null) {
-            return '';
+        if ($value instanceof DateTimeInterface) {
+            return $value->format('d/m/Y H:i');
         }
-        if (is_float($value) && floor($value) === $value) {
-            $value = (int) $value;
+        if (is_float($value)) {
+            return $this->formatNumber($value);
         }
-        $text = trim((string) $value);
-        $text = str_replace(["\r", "\n", "\t", ';'], [' ', ' ', ' ', ','], $text);
-        return preg_replace('/\s+/u', ' ', $text) ?? $text;
-    }
 
-    private function cleanIdentifier(mixed $value): string
-    {
-        $text = $this->cleanText($value);
-        return preg_replace('/[^A-Za-z0-9-]/', '', $text) ?? $text;
-    }
-
-    private function digitsOnly(mixed $value): string
-    {
-        $text = $this->numericText($value);
-        return preg_replace('/\D+/', '', $text) ?? '';
+        return Str::squish(str_replace(';', ' ', (string) ($value ?? '')));
     }
 
     private function numericText(mixed $value): string
     {
-        if ($value === null || $value === '') {
-            return '';
+        $text = $this->cleanText($value);
+        if (preg_match('/^\d+(?:[.,]\d+)?$/D', $text)) {
+            return $this->formatNumber((float) str_replace(',', '.', $text));
         }
-        if (is_int($value)) {
-            return (string) $value;
-        }
-        if (is_float($value)) {
-            if (floor($value) === $value) {
-                return (string) ((int) $value);
-            }
-            return rtrim(rtrim(number_format($value, 6, '.', ''), '0'), '.');
-        }
-        $text = trim((string) $value);
-        if (preg_match('/^-?\d+\.0+$/', $text)) {
-            return strstr($text, '.', true) ?: '0';
-        }
+
         return $text;
     }
 
-    private function toFloat(string $value): ?float
+    private function isNonnegativeNumber(string $value): bool
     {
-        $normalized = str_replace(',', '.', trim($value));
-        if ($normalized === '' || ! is_numeric($normalized)) {
-            return null;
+        return preg_match('/^\d+(?:\.\d+)?$/D', $value) === 1;
+    }
+
+    private function dateText(mixed $value, bool $withTime): string
+    {
+        $output = $withTime ? 'd/m/Y H:i' : 'd/m/Y';
+        if ($value instanceof DateTimeInterface) {
+            return $value->format($output);
+        }
+        if (is_numeric($value) && (float) $value > 1000 && (float) $value < 2958466) {
+            try {
+                return ExcelDate::excelToDateTimeObject((float) $value)->format($output);
+            } catch (Throwable) {
+                return $this->cleanText($value);
+            }
+        }
+        $text = $this->cleanText($value);
+        $text = preg_replace_callback('/\s+(a\.?\s*m\.?|p\.?\s*m\.?)$/iu',
+            static fn (array $match): string => str_starts_with(strtolower($match[1]), 'p') ? ' PM' : ' AM', $text) ?? $text;
+        if (preg_match('/^(\d{1,2}\/\d{1,2}\/(?:\d{4}|\d{2}))(?:\/|\s+)(?:h\s*:?\s*)?(\d{1,2}:\d{2})\s*(am|pm)$/iu', $text, $parts)) {
+            $formatted = $parts[1].' '.$parts[2].' '.strtoupper($parts[3]);
+            $year = explode('/', $parts[1])[2];
+            $format = strlen($year) === 2 ? 'd/m/y h:i A' : 'd/m/Y h:i A';
+
+            return $this->parseDate($formatted, [$format])?->format($output) ?? $text;
+        }
+        $formats = $withTime
+            ? ['d/m/Y H:i', 'd-m-Y H:i', 'Y-m-d H:i', 'Y-m-d H:i:s', 'd/m/Y h:i A', 'd-m-Y h:i A', 'd/m/y h:i A']
+            : ['d/m/Y', 'd-m-Y', 'Y-m-d', 'd/m/Y H:i', 'Y-m-d H:i:s'];
+
+        return $this->parseDate($text, $formats)?->format($output) ?? $text;
+    }
+
+    /** @param array<int, string> $formats */
+    private function parseDate(string $text, array $formats): ?DateTimeImmutable
+    {
+        foreach ($formats as $format) {
+            $date = DateTimeImmutable::createFromFormat('!'.$format, $text);
+            $issues = DateTimeImmutable::getLastErrors();
+            if ($date !== false && ($issues === false || ($issues['warning_count'] === 0 && $issues['error_count'] === 0))) {
+                return $date;
+            }
         }
 
-        return (float) $normalized;
+        return null;
     }
 
     private function formatNumber(float $value): string
     {
-        if (abs($value - round($value)) < 0.000001) {
-            return (string) ((int) round($value));
-        }
-
         return rtrim(rtrim(number_format($value, 6, '.', ''), '0'), '.');
     }
 
     private function normalizeHeader(string $value): string
     {
-        $value = trim($value);
-        $transliterated = iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $value);
-        if (is_string($transliterated)) {
-            $value = $transliterated;
-        }
-        $value = strtolower($value);
-        $value = preg_replace('/[^a-z0-9]+/', ' ', $value) ?? $value;
-        return trim(preg_replace('/\s+/', ' ', $value) ?? $value);
+        return trim(preg_replace('/[^a-z0-9]+/', ' ', strtolower(Str::ascii($value))) ?? '');
     }
 
     private function monthName(int $month): string
     {
-        return [
-            1 => 'ENERO', 2 => 'FEBRERO', 3 => 'MARZO', 4 => 'ABRIL',
-            5 => 'MAYO', 6 => 'JUNIO', 7 => 'JULIO', 8 => 'AGOSTO',
-            9 => 'SEPTIEMBRE', 10 => 'OCTUBRE', 11 => 'NOVIEMBRE', 12 => 'DICIEMBRE',
-        ][$month];
+        return [1 => 'ENERO', 2 => 'FEBRERO', 3 => 'MARZO', 4 => 'ABRIL', 5 => 'MAYO', 6 => 'JUNIO',
+            7 => 'JULIO', 8 => 'AGOSTO', 9 => 'SEPTIEMBRE', 10 => 'OCTUBRE', 11 => 'NOVIEMBRE', 12 => 'DICIEMBRE'][$month];
+    }
+
+    /** @return array{source_row: int, field_number: int, field_name: string, value: string, message: string, severity: string} */
+    private function error(int $row, int $index, string $value, string $message): array
+    {
+        return ['source_row' => $row, 'field_number' => $index + 1, 'field_name' => self::FIELD_NAMES[$index],
+            'value' => $value, 'message' => $message, 'severity' => 'error'];
+    }
+
+    /** @return array{source_row: int, field_number: int, field_name: string, value: string, message: string, severity: string} */
+    private function warning(int $row, int $index, string $value, string $message): array
+    {
+        return [...$this->error($row, $index, $value, $message), 'severity' => 'warning'];
     }
 }
